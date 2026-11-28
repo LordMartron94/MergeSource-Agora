@@ -62,4 +62,26 @@ if(BUILD_TESTING)
     target_link_libraries(agora_color_tests PRIVATE MergeSource::Options Agora::Agora)
 
     add_test(NAME agora_color_tests COMMAND agora_color_tests)
+
+    add_executable(agora_repl_completion_tests tests/a_repl_completion_tests.c)
+
+    target_link_libraries(agora_repl_completion_tests PRIVATE MergeSource::Options Agora::Agora)
+
+    add_test(NAME agora_repl_completion_tests COMMAND agora_repl_completion_tests)
+
+    if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+        add_executable(agora_repl_terminal_tests tests/a_repl_terminal_tests.c)
+
+        target_link_libraries(agora_repl_terminal_tests PRIVATE MergeSource::Options Agora::Agora)
+
+        find_library(AGORA_TEST_UTIL_LIBRARY util)
+
+        if(AGORA_TEST_UTIL_LIBRARY)
+            target_link_libraries(agora_repl_terminal_tests PRIVATE "${AGORA_TEST_UTIL_LIBRARY}")
+        endif()
+
+        add_test(NAME agora_repl_terminal_tests COMMAND agora_repl_terminal_tests)
+
+        set_tests_properties(agora_repl_terminal_tests PROPERTIES TIMEOUT 15)
+    endif()
 endif()

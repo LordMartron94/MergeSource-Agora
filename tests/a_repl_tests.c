@@ -302,6 +302,7 @@ int main(int argc, char **argv) {
 
   nexus_memory_bytes_clear(&state, NEXUS_SIZEOF(state));
   agora_repl_configuration_initialize(&configuration);
+  configuration.tab_completion_enabled = TRUE;
 
   state.repl     = agora_repl_create(&configuration);
   state.root     = agora_repl_commandset_create(state.repl);

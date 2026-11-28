@@ -13,7 +13,8 @@
   X(AGORA_ERROR_REPL_ARGUMENT_LIMIT, 0u, 3u, library, facility)                                                                                      \
   X(AGORA_ERROR_REPL_DUPLICATE_KEY, 0u, 4u, library, facility)                                                                                       \
   X(AGORA_ERROR_REPL_INPUT, 0u, 5u, library, facility)                                                                                               \
-  X(AGORA_ERROR_REPL_OUTPUT, 0u, 6u, library, facility)
+  X(AGORA_ERROR_REPL_OUTPUT, 0u, 6u, library, facility)                                                                                              \
+  X(AGORA_ERROR_REPL_COMPLETION, 0u, 7u, library, facility)
 
 NEXUS_ERROR_FACILITY_DEFINE(AgoraReplError, AGORA_ERROR_LIBRARY_IDENTIFIER, AGORA_ERROR_REPL_FACILITY, AGORA_REPL_ERROR_LIST)
 
@@ -48,6 +49,16 @@ struct ARepl {
   char prompt_color_sequence[32];
   char help_color_sequence[32];
   char error_color_sequence[32];
+};
+
+struct AReplCompletions {
+  char     **candidates;
+  uint_large count;
+  uint_large limit;
+
+  char      *prefix;
+  uint_large replacement_start;
+  uint_large replacement_end;
 };
 
 static char *repl_string_copy(const char *text) {
@@ -498,6 +509,8 @@ ARepl *agora_repl_create(const AReplConfiguration *configuration) {
   NEXUS_PROGRAM_PRECONDITION(configuration != NULL && configuration->prompt != NULL, "Agora configuration and prompt must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(configuration->prompt_mode >= AROM_AUTO && configuration->prompt_mode < AROM_COUNT, "Invalid Agora prompt mode");
   NEXUS_PROGRAM_PRECONDITION(configuration->color_mode >= AROM_AUTO && configuration->color_mode < AROM_COUNT, "Invalid Agora color mode");
+  NEXUS_PROGRAM_PRECONDITION(configuration->completion_limit > 0 && configuration->completion_limit <= UINT_LARGE_MAX_VAL / NEXUS_SIZEOF(char *),
+                             "Invalid Agora completion limit");
 
   repl_color_validate(configuration->prompt_color);
   repl_color_validate(configuration->help_color);
@@ -636,16 +649,599 @@ ACommandset *agora_repl_commandset_swap(ARepl *repl, ACommandset *commandset) {
   return previous;
 }
 
+NexusError *agora_repl_completion_add(AReplCompletions *completions, const char *candidate) {
+  uint_large length;
+  uint_large index;
+  byte       character;
+
+  NEXUS_PROGRAM_PRECONDITION(completions != NULL && candidate != NULL, "Agora completion arguments must not be NULL");
+
+  if (!nexus_strings_string_starts_with(candidate, completions->prefix)) {
+    return NEXUS_PROGRAM_ERROR_SUCCESS();
+  }
+
+  length = (uint_large)nexus_strings_string_length_get(candidate);
+
+  if (length > AGORA_REPL_MAX_LINE_LENGTH) {
+    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_AGORA_ERROR_REPL_COMPLETION, "%s", "Completion is too long");
+  }
+
+  for (index = 0; index < length; index++) {
+    character = (byte)candidate[index];
+
+    if (character < 32 || character == 127) {
+      return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_AGORA_ERROR_REPL_COMPLETION, "%s", "Completion contains a control character");
+    }
+  }
+
+  for (index = 0; index < completions->count; index++) {
+    if (nexus_strings_string_equals(completions->candidates[index], candidate)) {
+      return NEXUS_PROGRAM_ERROR_SUCCESS();
+    }
+  }
+
+  if (completions->count == completions->limit) {
+    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_AGORA_ERROR_REPL_COMPLETION, "%s", "Completion limit reached");
+  }
+
+  completions->candidates[completions->count++] = repl_string_copy(candidate);
+
+  return NEXUS_PROGRAM_ERROR_SUCCESS();
+}
+
+uint_large agora_repl_completion_count_get(const AReplCompletions *completions) {
+  NEXUS_PROGRAM_PRECONDITION(completions != NULL, "Agora completions must not be NULL");
+
+  return completions->count;
+}
+
+AReplCompletion agora_repl_completion_at(const AReplCompletions *completions, uint_large index) {
+  AReplCompletion completion;
+
+  NEXUS_PROGRAM_PRECONDITION(completions != NULL && index < completions->count, "Invalid Agora completion index");
+
+  completion.text              = completions->candidates[index];
+  completion.replacement_start = completions->replacement_start;
+  completion.replacement_end   = completions->replacement_end;
+
+  return completion;
+}
+
+void agora_repl_completion_destroy(AReplCompletions *completions) {
+  uint_large index;
+
+  if (completions == NULL) {
+    return;
+  }
+
+  for (index = 0; index < completions->count; index++) {
+    nexus_memory_deallocate(completions->candidates[index]);
+  }
+
+  if (completions->prefix != NULL) {
+    nexus_memory_deallocate(completions->prefix);
+  }
+
+  nexus_memory_deallocate((void *)completions->candidates);
+  nexus_memory_deallocate(completions);
+}
+
+NexusError *agora_repl_complete(ARepl *repl, ACommandset *commandset, const char *line, uint_large cursor, AReplCompletions **out_completions) {
+  AReplCompletions      *completions;
+  AReplCompletionRequest request;
+  ACommandset           *candidate_set;
+  ACommand              *command;
+  ACommandEntry         *entry;
+  NexusError            *error;
+  char                  *scratch;
+  char                  *output;
+  char                  *token;
+  const char            *command_name;
+  uint_large             length;
+  uint_large             position;
+  uint_large             start;
+  uint_large             end;
+  char                   quote;
+  char                   character;
+  uint8                  alias_index;
+
+  NEXUS_PROGRAM_PRECONDITION(repl != NULL && commandset != NULL && line != NULL && out_completions != NULL,
+                             "Agora completion query arguments must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(commandset->owner == repl, "Foreign Agora completion command set");
+
+  *out_completions = NULL;
+  length           = (uint_large)nexus_strings_string_length_get(line);
+
+  if (length > AGORA_REPL_MAX_LINE_LENGTH || cursor > length) {
+    return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_AGORA_ERROR_REPL_COMPLETION, "%s", "Invalid completion line or cursor");
+  }
+
+  scratch       = (char *)nexus_memory_allocate(cursor + 2);
+  output        = scratch;
+  position      = 0;
+  candidate_set = commandset;
+  command_name  = NULL;
+  token         = output;
+  *token        = '\0';
+
+  /* Decode only the prefix; incomplete quotes and escapes are valid here. */
+  for (;;) {
+    while (position < cursor && repl_character_is_space(line[position])) {
+      position++;
+    }
+
+    start = position;
+    token = output;
+    quote = '\0';
+
+    while (position < cursor) {
+      character = line[position];
+
+      if (quote == '\0' && repl_character_is_space(character)) {
+        break;
+      }
+
+      position++;
+
+      if (character == '\\' && quote != '\'') {
+        if (position < cursor) {
+          *output++ = line[position++];
+        }
+      } else if ((character == '\'' || character == '"') && quote == '\0') {
+        quote = character;
+      } else if (character == quote) {
+        quote = '\0';
+      } else {
+        *output++ = character;
+      }
+    }
+
+    *output++ = '\0';
+
+    if (position == cursor) {
+      break;
+    }
+
+    if (command_name == NULL) {
+      command_name = token;
+    }
+
+    if (candidate_set != NULL) {
+      command = repl_command_find(candidate_set, token);
+
+      if (command != NULL) {
+        command_name  = token;
+        candidate_set = command->subcommands;
+      } else {
+        candidate_set = NULL;
+      }
+    }
+  }
+
+  end   = start;
+  quote = '\0';
+
+  /* The result replaces the entire raw token, including any suffix after cursor. */
+  while (end < length) {
+    character = line[end];
+
+    if (quote == '\0' && repl_character_is_space(character)) {
+      break;
+    }
+
+    end++;
+
+    if (character == '\\' && quote != '\'') {
+      if (end < length) {
+        end++;
+      }
+    } else if ((character == '\'' || character == '"') && quote == '\0') {
+      quote = character;
+    } else if (character == quote) {
+      quote = '\0';
+    }
+  }
+
+  completions                    = (AReplCompletions *)nexus_memory_allocate(NEXUS_SIZEOF(*completions));
+  completions->count             = 0;
+  completions->limit             = repl->configuration.completion_limit;
+  completions->candidates        = (char **)nexus_memory_allocate(completions->limit * NEXUS_SIZEOF(char *));
+  completions->prefix            = repl_string_copy(token);
+  completions->replacement_start = start;
+  completions->replacement_end   = end;
+
+  if (candidate_set != NULL) {
+    for (entry = candidate_set->first; entry != NULL; entry = entry->next) {
+      for (alias_index = 0; alias_index < entry->command.aliases_count; alias_index++) {
+        error = agora_repl_completion_add(completions, entry->command.aliases[alias_index]);
+
+        if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+          goto failure;
+        }
+      }
+    }
+  }
+
+  if (command_name == NULL) {
+    if (repl->configuration.builtin_help_enabled) {
+      error = agora_repl_completion_add(completions, "help");
+
+      if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+        goto failure;
+      }
+    }
+
+    if (repl->configuration.builtin_exit_enabled) {
+      error = agora_repl_completion_add(completions, "exit");
+
+      if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+        error = agora_repl_completion_add(completions, "quit");
+      }
+
+      if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+        goto failure;
+      }
+    }
+  }
+
+  if (repl->configuration.completion_fn != NULL) {
+    request.line       = line;
+    request.cursor     = cursor;
+    request.prefix     = completions->prefix;
+    request.command    = command_name;
+    request.commandset = candidate_set;
+
+    error = repl->configuration.completion_fn(&request, completions, repl->configuration.completion_user_data);
+    NEXUS_PROGRAM_POSTCONDITION(error != NULL, "Agora completion providers must return a NexusError");
+
+    if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+      goto failure;
+    }
+  }
+
+  nexus_memory_deallocate(scratch);
+  *out_completions = completions;
+
+  return NEXUS_PROGRAM_ERROR_SUCCESS();
+
+failure:
+  nexus_memory_deallocate(scratch);
+  agora_repl_completion_destroy(completions);
+
+  return error;
+}
+
+static NexusError *repl_prompt_print(const ARepl *repl, boolean show_prompt) {
+  boolean     colored;
+  NexusError *error;
+  NexusError *reset_error;
+
+  if (!show_prompt || repl->configuration.prompt[0] == '\0') {
+    return NEXUS_PROGRAM_ERROR_SUCCESS();
+  }
+
+  colored = repl_color_enabled(repl->configuration.color_mode, repl->configuration.prompt_color, nexus_stdio_stdout_is_terminal());
+  error   = NEXUS_PROGRAM_ERROR_SUCCESS();
+
+  if (colored) {
+    error = repl_output_write(repl->prompt_color_sequence);
+  }
+
+  if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+    error = repl_output_write(repl->configuration.prompt);
+  }
+
+  if (colored) {
+    reset_error = repl_output_write(AGORA_REPL_COLOR_RESET);
+
+    if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+      error = reset_error;
+    }
+  }
+
+  return error;
+}
+
+static NexusError *repl_edit_redraw(const ARepl *repl, const char *line, boolean show_prompt) {
+  NexusError *error;
+
+  error = repl_output_write("\r\033[2K");
+
+  if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+    error = repl_prompt_print(repl, show_prompt);
+  }
+
+  if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+    error = repl_output_write(line);
+  }
+
+  return error;
+}
+
+static NexusError *repl_edit_complete(ARepl *repl, char *line, uint_large *length, boolean show_prompt, boolean *previous_tab) {
+  AReplCompletions *completions;
+  NexusError       *error;
+  char              replacement[AGORA_REPL_MAX_LINE_LENGTH + 1];
+  const char       *first;
+  uint_large        common;
+  uint_large        index;
+  uint_large        character_index;
+  uint_large        written;
+  uint_large        required;
+  uint_large        prefix_length;
+  char              character;
+  boolean           append_space;
+
+  error = agora_repl_complete(repl, repl->active, line, *length, &completions);
+
+  if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+    return error;
+  }
+
+  NEXUS_PROGRAM_POSTCONDITION(completions != NULL, "A successful completion query must return a result");
+
+  if (completions->count == 0) {
+    *previous_tab = FALSE;
+    agora_repl_completion_destroy(completions);
+
+    return NEXUS_PROGRAM_ERROR_SUCCESS();
+  }
+
+  first  = completions->candidates[0];
+  common = (uint_large)nexus_strings_string_length_get(first);
+
+  for (index = 1; index < completions->count; index++) {
+    character_index = 0;
+
+    while (character_index < common && first[character_index] == completions->candidates[index][character_index]) {
+      character_index++;
+    }
+
+    common = character_index;
+  }
+
+  while (common > 0 && (((uint32)(byte)first[common] & 0xc0u) == 0x80u)) {
+    common--;
+  }
+
+  prefix_length = (uint_large)nexus_strings_string_length_get(completions->prefix);
+
+  if (completions->count > 1 && common <= prefix_length) {
+    if (*previous_tab) {
+      error = repl_output_write("\n");
+
+      for (index = 0; index < completions->count && error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code; index++) {
+        error = repl_output_write(completions->candidates[index]);
+
+        if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+          error = repl_output_write("\n");
+        }
+      }
+
+      if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+        error = repl_edit_redraw(repl, line, show_prompt);
+      }
+    }
+
+    *previous_tab = (boolean) !*previous_tab;
+    agora_repl_completion_destroy(completions);
+
+    return error;
+  }
+
+  written = 0;
+
+  if (common == 0) {
+    replacement[written++] = '\'';
+    replacement[written++] = '\'';
+  }
+
+  for (index = 0; index < common; index++) {
+    character = first[index];
+
+    required = written + ((character == ' ' || character == '\'' || character == '"' || character == '\\') ? 2u : 1u);
+
+    if (required > AGORA_REPL_MAX_LINE_LENGTH) {
+      error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_AGORA_ERROR_REPL_COMPLETION, "%s", "Completed line is too long");
+      goto complete;
+    }
+
+    if (character == ' ' || character == '\'' || character == '"' || character == '\\') {
+      replacement[written++] = '\\';
+    }
+
+    replacement[written++] = character;
+  }
+
+  append_space = (boolean)(completions->count == 1 && (common == 0 || (first[common - 1] != '/' && first[common - 1] != '\\')));
+
+  if (completions->replacement_start + written + (append_space ? 1u : 0u) > AGORA_REPL_MAX_LINE_LENGTH) {
+    error = NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_AGORA_ERROR_REPL_COMPLETION, "%s", "Completed line is too long");
+    goto complete;
+  }
+
+  if (append_space) {
+    replacement[written++] = ' ';
+  }
+
+  nexus_memory_bytes_copy(replacement, line + completions->replacement_start, written);
+  *length       = completions->replacement_start + written;
+  line[*length] = '\0';
+  *previous_tab = (boolean)(completions->count > 1);
+  error         = repl_edit_redraw(repl, line, show_prompt);
+
+complete:
+  agora_repl_completion_destroy(completions);
+
+  return error;
+}
+
+static NexusError *repl_edit_read_line(ARepl *repl, char *line, uint_large *length, boolean show_prompt, boolean *invalid_line, boolean *reached_eof,
+                                       boolean *cancelled) {
+  NexusError  *error;
+  NexusError  *completion_error;
+  byte         character;
+  uint_large   bytes_written;
+  unsigned int escape_state;
+  boolean      previous_tab;
+
+  *length       = 0;
+  *invalid_line = FALSE;
+  *reached_eof  = FALSE;
+  *cancelled    = FALSE;
+  line[0]       = '\0';
+  previous_tab  = FALSE;
+  escape_state  = 0;
+
+  for (;;) {
+    error = nexus_stdio_stdout_flush();
+
+    if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+      return error;
+    }
+
+    error = nexus_stdio_stdin_read_byte(&character, reached_eof);
+
+    if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code || *reached_eof) {
+      return error;
+    }
+
+    if (character < 32 && character != 27) {
+      escape_state = 0;
+    }
+
+    if (escape_state == 1) {
+      escape_state = character == '[' || character == 'O' ? 2u : 0u;
+
+      if (escape_state != 0) {
+        continue;
+      }
+    } else if (escape_state == 2) {
+      if (character >= '@' && character <= '~') {
+        escape_state = 0;
+      }
+
+      continue;
+    }
+
+    if (character == 27) {
+      escape_state = 1;
+      previous_tab = FALSE;
+
+      continue;
+    }
+
+    if (character == '\t' && !*invalid_line) {
+      error = repl_edit_complete(repl, line, length, show_prompt, &previous_tab);
+
+      if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+        if (error->code == GLOBAL_AGORA_ERROR_REPL_OUTPUT) {
+          return error;
+        }
+
+        completion_error = error;
+        error            = repl_output_write("\n");
+
+        if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+          return error;
+        }
+
+        if (!repl_error_print(repl, completion_error)) {
+          return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_AGORA_ERROR_REPL_OUTPUT, "%s", "Unable to report completion failure");
+        }
+
+        error = repl_edit_redraw(repl, line, show_prompt);
+
+        if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+          return error;
+        }
+
+        previous_tab = FALSE;
+      }
+
+      continue;
+    }
+
+    previous_tab = FALSE;
+
+    if (character == '\n' || character == '\r') {
+      return repl_output_write("\n");
+    }
+
+    if (character == 3) {
+      *cancelled = TRUE;
+
+      return repl_output_write("\n");
+    }
+
+    if (character == 4 && *length == 0) {
+      *reached_eof = TRUE;
+
+      return repl_output_write("\n");
+    }
+
+    if (character == 21) {
+      *length       = 0;
+      *invalid_line = FALSE;
+      line[0]       = '\0';
+      error         = repl_edit_redraw(repl, line, show_prompt);
+
+      if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+        return error;
+      }
+
+      continue;
+    }
+
+    if (character == 8 || character == 127) {
+      if (*length > 0) {
+        (*length)--;
+
+        while (*length > 0 && (((uint32)(byte)line[*length] & 0xc0u) == 0x80u)) {
+          (*length)--;
+        }
+
+        line[*length] = '\0';
+        error         = repl_edit_redraw(repl, line, show_prompt);
+
+        if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+          return error;
+        }
+      }
+
+      continue;
+    }
+
+    if (character == 0 || *length == AGORA_REPL_MAX_LINE_LENGTH) {
+      *invalid_line = TRUE;
+    } else if (character >= 32) {
+      line[(*length)++] = (char)character;
+      line[*length]     = '\0';
+      error             = nexus_stdio_stdout_write(&character, 1, &bytes_written);
+
+      if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+        return error;
+      }
+
+      if (bytes_written != 1) {
+        return NEXUS_PROGRAM_ERROR_FAILURE(GLOBAL_AGORA_ERROR_REPL_OUTPUT, "%s", "Unable to echo terminal input");
+      }
+    }
+  }
+}
+
 void agora_repl_run(ARepl *repl, ACommandset *initial_commandset) {
   char        line[AGORA_REPL_MAX_LINE_LENGTH + 1];
   uint_large  length;
   byte        character;
   boolean     invalid_line;
   boolean     reached_eof;
-  boolean     colored;
   boolean     show_prompt;
+  boolean     editing;
+  boolean     use_editor;
+  boolean     cancelled;
   NexusError *error;
-  NexusError *reset_error;
+  NexusError *restore_error;
 
   NEXUS_PROGRAM_PRECONDITION(repl != NULL && initial_commandset != NULL, "Agora REPL and initial command set must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(initial_commandset->owner == repl, "Foreign Agora initial command set");
@@ -655,33 +1251,29 @@ void agora_repl_run(ARepl *repl, ACommandset *initial_commandset) {
   repl->running = TRUE;
   show_prompt =
       repl_output_mode_enabled(repl->configuration.prompt_mode, (boolean)(nexus_stdio_stdin_is_terminal() && nexus_stdio_stdout_is_terminal()));
+  editing = FALSE;
+
+  use_editor = (boolean)(repl->configuration.tab_completion_enabled && nexus_stdio_stdin_is_terminal() && nexus_stdio_stdout_is_terminal());
 
   while (repl->active != NULL) {
-    if (show_prompt && repl->configuration.prompt[0] != '\0') {
-      colored = repl_color_enabled(repl->configuration.color_mode, repl->configuration.prompt_color, nexus_stdio_stdout_is_terminal());
-      error   = NEXUS_PROGRAM_ERROR_SUCCESS();
-
-      if (colored) {
-        error = repl_output_write(repl->prompt_color_sequence);
-      }
-
-      if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
-        error = repl_output_write(repl->configuration.prompt);
-      }
-
-      if (colored) {
-        reset_error = repl_output_write(AGORA_REPL_COLOR_RESET);
-
-        if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
-          error = reset_error;
-        }
-      }
+    if (use_editor) {
+      error = nexus_stdio_stdin_edit_begin();
 
       if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
         (void)repl_error_print(repl, error);
 
         break;
       }
+
+      editing = TRUE;
+    }
+
+    error = repl_prompt_print(repl, show_prompt);
+
+    if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+      (void)repl_error_print(repl, error);
+
+      break;
     }
 
     error = nexus_stdio_stdout_flush();
@@ -694,25 +1286,50 @@ void agora_repl_run(ARepl *repl, ACommandset *initial_commandset) {
 
     length       = 0;
     invalid_line = FALSE;
+    cancelled    = FALSE;
 
-    for (;;) {
-      error = nexus_stdio_stdin_read_byte(&character, &reached_eof);
+    if (editing) {
+      error = repl_edit_read_line(repl, line, &length, show_prompt, &invalid_line, &reached_eof, &cancelled);
+    } else {
+      for (;;) {
+        error = nexus_stdio_stdin_read_byte(&character, &reached_eof);
 
-      if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code || reached_eof || character == '\n') {
+        if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code || reached_eof || character == '\n') {
+          break;
+        }
+
+        if (character == '\0' || length == AGORA_REPL_MAX_LINE_LENGTH) {
+          invalid_line = TRUE;
+        } else {
+          line[length++] = (char)character;
+        }
+      }
+    }
+
+    if (editing) {
+      restore_error = nexus_stdio_stdin_edit_end();
+
+      if (restore_error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+        if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+          (void)repl_error_print(repl, error);
+        }
+
+        (void)repl_error_print(repl, restore_error);
+
         break;
       }
 
-      if (character == '\0' || length == AGORA_REPL_MAX_LINE_LENGTH) {
-        invalid_line = TRUE;
-      } else {
-        line[length++] = (char)character;
-      }
+      editing = FALSE;
     }
 
     if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
       (void)repl_error_print(repl, error);
 
       break;
+    }
+
+    if (cancelled) {
+      continue;
     }
 
     if (reached_eof && length == 0 && !invalid_line) {
@@ -733,6 +1350,14 @@ void agora_repl_run(ARepl *repl, ACommandset *initial_commandset) {
 
     if (reached_eof) {
       break;
+    }
+  }
+
+  if (editing) {
+    error = nexus_stdio_stdin_edit_end();
+
+    if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+      (void)repl_error_print(repl, error);
     }
   }
 

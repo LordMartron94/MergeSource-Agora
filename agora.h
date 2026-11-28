@@ -39,8 +39,46 @@ Layer: command dispatch above Nexus and Echo.
 #  error AGORA_REPL_MAX_LINE_LENGTH must be positive
 #endif
 
-typedef struct ARepl       ARepl;
-typedef struct ACommandset ACommandset;
+typedef struct ARepl            ARepl;
+typedef struct ACommandset      ACommandset;
+typedef struct AReplCompletions AReplCompletions;
+
+/*
+Summary: borrowed context for a client completion provider.
+Description:
+  cursor is a byte offset in line. prefix is the decoded current token up
+  to cursor, accepting unfinished quotes/escapes. command is the matched leaf
+  alias (or first command token), NULL while completing the first word.
+  commandset is the set whose aliases can complete the current word, or NULL
+  when completing arguments. Providers add full decoded tokens with completion_add.
+Ownership: all strings and commandset are borrowed only during the callback.
+*/
+typedef struct AReplCompletionRequest {
+  const char  *line;
+  uint_large   cursor;
+  const char  *prefix;
+  const char  *command;
+  ACommandset *commandset;
+} AReplCompletionRequest;
+
+/*
+Summary: adds client-specific argument or command candidates to completions.
+Ownership: request/completions are borrowed for this call; user_data is client-owned.
+Errors: return a non-NULL NexusError; propagate completion_add failures.
+Thread-safety: synchronous; do not mutate, rerun, or destroy the REPL here.
+*/
+typedef NexusError *AReplCompletionFn(const AReplCompletionRequest *request, AReplCompletions *completions, void *user_data);
+
+/*
+Summary: one decoded completion and the raw token span it replaces in the line.
+Description: replacement_end is exclusive; the range is measured in bytes.
+Ownership: text is borrowed until the owning completions object is destroyed.
+*/
+typedef struct AReplCompletion {
+  const char *text;
+  uint_large  replacement_start;
+  uint_large  replacement_end;
+} AReplCompletion;
 
 /*
 Summary: a color represented by normalized red, green, blue, and alpha channels.
@@ -160,7 +198,9 @@ Description:
   Alpha zero disables a color slot. Fractional alpha blends against the
   opaque color_background, which represents the client's terminal background.
   Empty prompt text suppresses the prompt entirely.
-Ownership: create copies the prompt and settings; client storage may then be released.
+Ownership:
+  Create copies the prompt and settings. completion_user_data remains borrowed
+  until the REPL is destroyed; never free it while completion callbacks can run.
 */
 typedef struct AReplConfiguration {
   const char     *prompt;
@@ -174,6 +214,11 @@ typedef struct AReplConfiguration {
 
   boolean builtin_help_enabled;
   boolean builtin_exit_enabled;
+
+  boolean            tab_completion_enabled;
+  uint_large         completion_limit;
+  AReplCompletionFn *completion_fn;
+  void              *completion_user_data;
 } AReplConfiguration;
 
 /*
@@ -181,7 +226,7 @@ Summary: initializes configuration with the default prompt and plain output.
 Description:
   The prompt is "> ", presentation modes are automatic, color slots are
   disabled, the alpha-compositing background is black, and built-in help/exit
-  commands are enabled.
+  commands are enabled. Tab editing is disabled; completion_limit defaults to 64.
 Errors: NULL configuration is a programmer error (asserts).
 */
 static NEXUS_MAYBE_UNUSED void agora_repl_configuration_initialize(AReplConfiguration *configuration) {
@@ -198,6 +243,11 @@ static NEXUS_MAYBE_UNUSED void agora_repl_configuration_initialize(AReplConfigur
 
   configuration->builtin_help_enabled = TRUE;
   configuration->builtin_exit_enabled = TRUE;
+
+  configuration->tab_completion_enabled = FALSE;
+  configuration->completion_limit       = 64;
+  configuration->completion_fn          = NULL;
+  configuration->completion_user_data   = NULL;
 }
 
 /*
@@ -260,7 +310,7 @@ Ownership:
   its command sets with destroy.
 Errors:
   NULL configuration/prompt, invalid presentation modes or color channels,
-  or a color_background whose alpha is not one asserts.
+  a color_background whose alpha is not one, or an invalid completion_limit asserts.
 Thread-safety: synchronize REPL operations and Nexus allocator/error-pool use.
 */
 extern ARepl *agora_repl_create(const AReplConfiguration *configuration);
@@ -271,6 +321,48 @@ Ownership: invalidates repl and every command set it owns; never frees user_data
 Errors: a NULL or currently running REPL is a programmer error (asserts).
 */
 extern void agora_repl_destroy(ARepl *repl);
+
+/*
+Summary: collects command aliases, enabled built-ins, and client completions.
+Description:
+  Resolves nested command sets using complete tokens before cursor. Works
+  independently of the terminal and tab_completion_enabled. Prefix matching
+  and deduplication apply to automatic and client candidates together.
+Params: out_completions  required out; NULL on failure
+Ownership: caller destroys a successful result with completion_destroy.
+Errors:
+  NULL arguments or a foreign command set assert. Invalid cursor/line size,
+  completion limits, invalid candidates, or provider errors return Nexus errors.
+Thread-safety: serialize access to repl and Nexus allocation/error facilities.
+*/
+extern NEXUS_NODISCARD NexusError *agora_repl_complete(ARepl *repl, ACommandset *commandset, const char *line, uint_large cursor,
+                                                       AReplCompletions **out_completions);
+
+/*
+Summary: copies a full decoded candidate if it matches the current prefix.
+Description: duplicates and nonmatches are ignored; insertion order is preserved.
+Ownership: copies candidate; caller retains its storage.
+Errors:
+  NULL arguments assert. Control characters, overlong candidates, and exceeding
+  the configured completion_limit return errors without adding a candidate.
+*/
+extern NEXUS_NODISCARD NexusError *agora_repl_completion_add(AReplCompletions *completions, const char *candidate);
+
+/*
+Summary: returns the number of candidates; NULL completions asserts.
+*/
+extern uint_large agora_repl_completion_count_get(const AReplCompletions *completions);
+
+/*
+Summary: returns a candidate view; NULL completions or an out-of-range index asserts.
+Ownership: text remains owned by completions; never free it separately.
+*/
+extern AReplCompletion agora_repl_completion_at(const AReplCompletions *completions, uint_large index);
+
+/*
+Summary: destroys a completion result and its copied candidates; NULL is accepted.
+*/
+extern void agora_repl_completion_destroy(AReplCompletions *completions);
 
 /*
 Summary: appends a command with unique, case-sensitive aliases to commandset.
@@ -311,6 +403,9 @@ Description:
   value. Negative numeric tokens are positional. No shell expansion occurs.
   Enabled, unregistered help, exit, and quit are built-ins; registered aliases win.
   Overlong lines and embedded NULs are rejected as whole lines.
+  Enabled tab completion uses Nexus's POSIX terminal editing scope only when
+  stdin/stdout are terminals. Backspace, Ctrl-U, Ctrl-C, and Ctrl-D edit,
+  clear, cancel, and finish input. Piped input keeps its normal line semantics.
 Ownership: callback strings are borrowed from this invocation's input buffer.
 Errors:
   NULL repl/initial_commandset, a foreign initial set, or recursive run

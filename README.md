@@ -21,8 +21,18 @@ Run the REPL tests from the workspace root:
 
 ```sh
 make configure
-cmake --build build/Debug --target agora_repl_tests agora_repl_configuration_tests agora_color_tests
-ctest --test-dir build/Debug -R '^agora_.*_tests$' --output-on-failure
+cmake --build build/Debug --target \
+    agora_repl_tests agora_repl_configuration_tests \
+    agora_color_tests agora_repl_completion_tests
+ctest --test-dir build/Debug -R '^agora_(color|repl(_configuration|_completion)?)_tests$' --output-on-failure
+```
+
+Linux also provides `agora_repl_terminal_tests`, which drives a pseudo-terminal
+and checks completion before Enter and restoration of terminal settings.
+
+```sh
+cmake --build build/Debug --target agora_repl_terminal_tests
+ctest --test-dir build/Debug -R '^agora_repl_terminal_tests$' --output-on-failure
 ```
 
 ## API lifecycle
@@ -115,6 +125,75 @@ Set `builtin_help_enabled` or `builtin_exit_enabled` to `FALSE` to disable
 fallback `help` or `exit`/`quit` handling. Those tokens then use ordinary command
 lookup, so clients can register their own handlers. Built-in help lists only
 the enabled fallback commands that have no registered alias overriding them.
+
+## Tab completion
+
+Enable interactive completion through the configuration passed to create:
+
+```c
+AReplConfiguration configuration;
+ARepl *repl;
+
+agora_repl_configuration_initialize(&configuration);
+
+configuration.tab_completion_enabled = TRUE;
+
+repl = agora_repl_create(&configuration);
+```
+
+Tab completes aliases in the active command set and resolves inline subcommands,
+such as `tools bu`. Enabled fallback commands (`help`, `exit`, `quit`) are also
+candidates. A unique match is inserted with a trailing space; directory-like
+candidates ending in `/` or `\` stay open for further completion. Multiple
+matches extend their common prefix. Press Tab again to list remaining choices.
+Spaces, quotes, and backslashes in inserted tokens are escaped for Agora's parser.
+
+Clients can supply argument or option completions with a synchronous provider:
+
+```c
+static NexusError *client_complete(const AReplCompletionRequest *request,
+                                   AReplCompletions *completions, void *user_data) {
+  (void)user_data;
+
+  if (request->command != NULL && nexus_strings_string_equals(request->command, "open")) {
+    return agora_repl_completion_add(completions, "demo file");
+  }
+
+  return NEXUS_PROGRAM_ERROR_SUCCESS();
+}
+```
+
+Set `configuration.completion_fn = client_complete` before creation. Optional
+`completion_user_data` is borrowed for the REPL's lifetime. The request contains
+the full input, cursor byte offset, decoded prefix, matched command alias, and
+command-set context. Providers add **full decoded tokens**, rather than suffixes;
+Agora copies candidates, filters by prefix, and removes duplicates. Providers
+return the Nexus success sentinel or propagate a failure from `completion_add`.
+They must not mutate or recursively run the REPL during a query.
+
+`completion_limit` defaults to 64 unique matches across automatic and client
+candidates. Exceeding it returns an error and discards the partial result.
+Candidates containing control characters or exceeding the line limit are
+rejected. Provider errors keep the edited line intact and allow another attempt.
+
+For a client-owned input UI, call `agora_repl_complete` directly, regardless of
+`tab_completion_enabled`. Iterate results with `agora_repl_completion_count_get`
+and `agora_repl_completion_at`, then release them with
+`agora_repl_completion_destroy`. Each candidate includes the raw token's byte
+range, with an exclusive end. Mid-token cursors and unfinished quotes/escapes
+are supported; querying never executes a command.
+
+Interactive editing currently uses POSIX terminals through Nexus and requires
+terminal stdin and stdout. Piped input retains its existing line semantics.
+Backspace deletes the last character, Ctrl-U clears the line, Ctrl-C cancels it,
+and Ctrl-D exits when the line is empty. This initial editor operates at the end
+of the line; cursor navigation and history can be implemented by client input
+UIs using the completion query API. Original terminal settings are restored
+before command executors run and when the REPL exits; Nexus also registers
+best-effort cleanup at normal process exit.
+
+See [ADR 0001](adr/0001-synchronous-completion-and-terminal-editing.md) for the
+completion ownership and terminal boundary.
 
 ## Commands and input
 
