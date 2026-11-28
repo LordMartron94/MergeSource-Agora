@@ -19,10 +19,28 @@ if(agora_sources)
     if(TARGET MergeSource::Options)
         target_link_libraries(agora PRIVATE MergeSource::Options)
     endif()
+
+    target_link_libraries(agora PUBLIC Nexus::Nexus Echo::Echo)
 else()
     add_library(agora INTERFACE)
 
     target_include_directories(agora INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
+    target_link_libraries(agora INTERFACE Nexus::Nexus Echo::Echo)
 endif()
 
 add_library(Agora::Agora ALIAS agora)
+
+if(BUILD_TESTING)
+    add_executable(agora_repl_tests tests/a_repl_tests.c)
+
+    target_link_libraries(agora_repl_tests PRIVATE MergeSource::Options Agora::Agora)
+
+    add_test(NAME agora_repl_tests
+        COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:agora_repl_tests>"
+            "-DTEST_INPUT=${CMAKE_CURRENT_BINARY_DIR}/repl-input.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_repl_tests.cmake"
+    )
+
+    set_tests_properties(agora_repl_tests PROPERTIES TIMEOUT 15)
+endif()
