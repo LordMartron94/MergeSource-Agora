@@ -43,4 +43,23 @@ if(BUILD_TESTING)
     )
 
     set_tests_properties(agora_repl_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(agora_repl_configuration_tests tests/a_repl_configuration_tests.c)
+
+    target_link_libraries(agora_repl_configuration_tests PRIVATE MergeSource::Options Agora::Agora)
+
+    add_test(NAME agora_repl_configuration_tests
+        COMMAND "${CMAKE_COMMAND}"
+            "-DTEST_EXECUTABLE=$<TARGET_FILE:agora_repl_configuration_tests>"
+            "-DTEST_INPUT=${CMAKE_CURRENT_BINARY_DIR}/repl-configuration-input.txt"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_repl_configuration_tests.cmake"
+    )
+
+    set_tests_properties(agora_repl_configuration_tests PROPERTIES TIMEOUT 15)
+
+    add_executable(agora_color_tests tests/a_color_tests.c)
+
+    target_link_libraries(agora_color_tests PRIVATE MergeSource::Options Agora::Agora)
+
+    add_test(NAME agora_color_tests COMMAND agora_color_tests)
 endif()

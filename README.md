@@ -20,13 +20,15 @@ CMake project.
 Run the REPL tests from the workspace root:
 
 ```sh
-make TARGET=agora_repl_tests
-ctest --test-dir build/Debug -R '^agora_repl_tests$' --output-on-failure
+make configure
+cmake --build build/Debug --target agora_repl_tests agora_repl_configuration_tests agora_color_tests
+ctest --test-dir build/Debug -R '^agora_.*_tests$' --output-on-failure
 ```
 
 ## API lifecycle
 
-1. Create an `ARepl` with `agora_repl_create`.
+1. Initialize an `AReplConfiguration`, set the client's preferences, and create
+   an `ARepl` with `agora_repl_create(&configuration)`.
 2. Create its command sets with `agora_repl_commandset_create`.
 3. Register fully initialized `ACommand` values using
    `agora_repl_commandset_command_add`. Each command needs one or more unique,
@@ -46,6 +48,73 @@ swapping to `NULL` stops the loop once the executor returns. It must not destroy
 or recursively run the active REPL. REPL operations are single-threaded, and
 applications must also synchronize access to Nexus allocation/error facilities
 and standard streams.
+
+## REPL configuration
+
+Configuration is required at creation. Initialize every field with the defaults
+before applying client-specific settings:
+
+```c
+AReplConfiguration configuration;
+ARepl *repl;
+
+agora_repl_configuration_initialize(&configuration);
+
+configuration.prompt = "shield> ";
+configuration.prompt_color = agora_color_hsv_create(180.0f, 1.0f, 1.0f);
+configuration.help_color = agora_color_hsl_create(120.0f, 1.0f, 0.5f);
+configuration.error_color = agora_color_hex_rgb_create(0xff4040u);
+
+repl = agora_repl_create(&configuration);
+```
+
+The default prompt is `> `, both presentation modes are `AROM_AUTO`, and color
+slots are disabled. The REPL copies the settings and prompt during
+creation; the client may then change or release its configuration storage.
+Settings remain fixed for that REPL's lifetime.
+
+`prompt_mode` and `color_mode` independently accept:
+
+- `AROM_AUTO`: show prompts when both stdin and stdout are terminals; emit
+  colors only when the stream receiving them is a terminal. Redirected stdout
+  and stderr are checked independently through Nexus.
+- `AROM_ALWAYS`: emit prompts or configured colors even in redirected output.
+- `AROM_NEVER`: suppress prompts or coloring regardless of the terminal.
+
+An empty prompt suppresses its text and coloring. Prompt text is literal,
+including `%` characters. Prompt, help, and error colors are typed `AColor`
+values; Agora handles terminal encoding and resets the style after each colored
+output block. Executor output remains under the client's control.
+
+### Color representations
+
+All constructors produce an `AColor` with normalized RGBA channels:
+
+| Representation | API | Input |
+| --- | --- | --- |
+| RGB / RGBA | `agora_color_rgb_create`, `agora_color_rgba_create` | Channels and alpha in 0..1 |
+| HSV / HSVA | `agora_color_hsv_create`, `agora_color_hsva_create` | Hue in 0..360 degrees; other channels in 0..1 |
+| HSL / HSLA | `agora_color_hsl_create`, `agora_color_hsla_create` | Hue in 0..360 degrees; other channels in 0..1 |
+| Numeric hex | `agora_color_hex_rgb_create`, `agora_color_hex_rgba_create` | `0xRRGGBB` / `0xRRGGBBAA` |
+| Hex text | `agora_color_hex_parse` | `#RGB`, `#RGBA`, `#RRGGBB`, `#RRGGBBAA`; optional `#` |
+
+HSV/HSL hue 360 is equivalent to zero. Hex parsing is case-insensitive and
+returns a `NexusError *`; invalid input leaves the output color unchanged.
+
+Alpha zero disables an individual presentation color. Partial alpha blends
+against `configuration.color_background`, an opaque reference background that
+defaults to black. Set it to the terminal background used by the client. For
+example, a half-transparent red prompt over blue becomes purple:
+
+```c
+configuration.color_background = agora_color_rgb_create(0.0f, 0.0f, 1.0f);
+configuration.prompt_color = agora_color_rgba_create(1.0f, 0.0f, 0.0f, 0.5f);
+```
+
+Set `builtin_help_enabled` or `builtin_exit_enabled` to `FALSE` to disable
+fallback `help` or `exit`/`quit` handling. Those tokens then use ordinary command
+lookup, so clients can register their own handlers. Built-in help lists only
+the enabled fallback commands that have no registered alias overriding them.
 
 ## Commands and input
 
@@ -72,9 +141,9 @@ and standard streams.
   commands and help text, and `exit`/`quit` stop the loop. These built-ins take
   no arguments.
 
-All input and output use Nexus stdio functions. Prompts are shown for terminal
-input; prompts and help use stdout. Parse/lookup/executor failures are rendered through
-Nexus to stderr, then the loop accepts the next line. Invalid commands never
+All input and output use Nexus stdio functions. Prompts and help use stdout;
+presentation follows the configuration. Parse/lookup/executor failures are
+rendered through Nexus to stderr, then the loop accepts the next line. Invalid commands never
 reach an executor. EOF accepts one final line without a newline. Input/output
 failures end the loop; overlong lines and embedded NULs are rejected in full,
 including consumption through the next newline. The REPL can be run again

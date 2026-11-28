@@ -43,6 +43,164 @@ typedef struct ARepl       ARepl;
 typedef struct ACommandset ACommandset;
 
 /*
+Summary: a color represented by normalized red, green, blue, and alpha channels.
+Description:
+  Every channel is finite and between zero and one. In REPL presentation,
+  zero alpha disables the slot; fractional alpha blends its RGB channels
+  against the configuration's opaque color_background.
+*/
+typedef struct AColor {
+  real32 red;
+  real32 green;
+  real32 blue;
+  real32 alpha;
+} AColor;
+
+/*
+Summary: constructs normalized RGBA; channels outside zero through one assert.
+*/
+static NEXUS_MAYBE_UNUSED AColor agora_color_rgba_create(real32 red, real32 green, real32 blue, real32 alpha) {
+  AColor color;
+
+  NEXUS_PROGRAM_PRECONDITION(red >= 0.0f && red <= 1.0f && green >= 0.0f && green <= 1.0f && blue >= 0.0f && blue <= 1.0f && alpha >= 0.0f &&
+                                 alpha <= 1.0f,
+                             "Agora color channels must be finite and between zero and one");
+
+  color.red   = red;
+  color.green = green;
+  color.blue  = blue;
+  color.alpha = alpha;
+
+  return color;
+}
+
+/*
+Summary: constructs opaque normalized RGB; channels outside zero through one assert.
+*/
+static NEXUS_MAYBE_UNUSED AColor agora_color_rgb_create(real32 red, real32 green, real32 blue) {
+  return agora_color_rgba_create(red, green, blue, 1.0f);
+}
+
+/*
+Summary: constructs HSVA with hue in degrees, saturation/value/alpha normalized.
+Returns: the equivalent normalized RGBA color; hue 360 is equivalent to zero.
+Errors: non-finite channels, hue outside 0..360, or other channels outside 0..1 assert.
+*/
+extern AColor agora_color_hsva_create(real32 hue, real32 saturation, real32 value, real32 alpha);
+
+/*
+Summary: constructs opaque HSV with hue in degrees and saturation/value normalized.
+*/
+static NEXUS_MAYBE_UNUSED AColor agora_color_hsv_create(real32 hue, real32 saturation, real32 value) {
+  return agora_color_hsva_create(hue, saturation, value, 1.0f);
+}
+
+/*
+Summary: constructs HSLA with hue in degrees, saturation/lightness/alpha normalized.
+Returns: the equivalent normalized RGBA color; hue 360 is equivalent to zero.
+Errors: non-finite channels, hue outside 0..360, or other channels outside 0..1 assert.
+*/
+extern AColor agora_color_hsla_create(real32 hue, real32 saturation, real32 lightness, real32 alpha);
+
+/*
+Summary: constructs opaque HSL with hue in degrees and saturation/lightness normalized.
+*/
+static NEXUS_MAYBE_UNUSED AColor agora_color_hsl_create(real32 hue, real32 saturation, real32 lightness) {
+  return agora_color_hsla_create(hue, saturation, lightness, 1.0f);
+}
+
+/*
+Summary: constructs opaque RGB from a numeric 0xRRGGBB value; higher bits assert.
+*/
+static NEXUS_MAYBE_UNUSED AColor agora_color_hex_rgb_create(uint32 rgb) {
+  NEXUS_PROGRAM_PRECONDITION(rgb <= 0xffffffu, "Agora RGB hex value must fit in 24 bits");
+
+  return agora_color_rgb_create((real32)((rgb >> 16u) & 0xffu) / 255.0f, (real32)((rgb >> 8u) & 0xffu) / 255.0f, (real32)(rgb & 0xffu) / 255.0f);
+}
+
+/*
+Summary: constructs RGBA from a numeric 0xRRGGBBAA value.
+*/
+static NEXUS_MAYBE_UNUSED AColor agora_color_hex_rgba_create(uint32 rgba) {
+  return agora_color_rgba_create((real32)((rgba >> 24u) & 0xffu) / 255.0f, (real32)((rgba >> 16u) & 0xffu) / 255.0f,
+                                 (real32)((rgba >> 8u) & 0xffu) / 255.0f, (real32)(rgba & 0xffu) / 255.0f);
+}
+
+/*
+Summary: parses RGB, RGBA, RRGGBB, or RRGGBBAA hex, optionally prefixed with #.
+Params: text  borrowed, NUL-terminated, case-insensitive hex without whitespace
+Ownership: text and output storage are borrowed only for this call.
+Errors:
+  NULL text/out_color asserts. Invalid lengths or digits return a Nexus
+  error and leave out_color unchanged. Missing alpha means fully opaque.
+*/
+extern NEXUS_NODISCARD NexusError *agora_color_hex_parse(const char *text, AColor *out_color);
+
+/*
+Summary: controls whether terminal presentation is automatic, forced, or disabled.
+Values:
+  AROM_AUTO    prompts require terminal stdin/stdout; colors require a terminal
+    on the stream receiving them
+  AROM_ALWAYS enables presentation even on redirected streams
+  AROM_NEVER  disables presentation
+*/
+typedef enum AReplOutputMode {
+  AROM_AUTO,
+  AROM_ALWAYS,
+  AROM_NEVER,
+
+  AROM_COUNT
+} AReplOutputMode;
+
+/*
+Summary: client-owned settings passed to agora_repl_create.
+Description:
+  Initialize with agora_repl_configuration_initialize, then override fields.
+  Colors are AColor values constructed from RGB(A), HSV(A), HSL(A), or hex.
+  Alpha zero disables a color slot. Fractional alpha blends against the
+  opaque color_background, which represents the client's terminal background.
+  Empty prompt text suppresses the prompt entirely.
+Ownership: create copies the prompt and settings; client storage may then be released.
+*/
+typedef struct AReplConfiguration {
+  const char     *prompt;
+  AReplOutputMode prompt_mode;
+
+  AReplOutputMode color_mode;
+  AColor          prompt_color;
+  AColor          help_color;
+  AColor          error_color;
+  AColor          color_background;
+
+  boolean builtin_help_enabled;
+  boolean builtin_exit_enabled;
+} AReplConfiguration;
+
+/*
+Summary: initializes configuration with the default prompt and plain output.
+Description:
+  The prompt is "> ", presentation modes are automatic, color slots are
+  disabled, the alpha-compositing background is black, and built-in help/exit
+  commands are enabled.
+Errors: NULL configuration is a programmer error (asserts).
+*/
+static NEXUS_MAYBE_UNUSED void agora_repl_configuration_initialize(AReplConfiguration *configuration) {
+  NEXUS_PROGRAM_PRECONDITION(configuration != NULL, "Agora configuration must not be NULL");
+
+  configuration->prompt      = "> ";
+  configuration->prompt_mode = AROM_AUTO;
+
+  configuration->color_mode       = AROM_AUTO;
+  configuration->prompt_color     = agora_color_rgba_create(0.0f, 0.0f, 0.0f, 0.0f);
+  configuration->help_color       = agora_color_rgba_create(0.0f, 0.0f, 0.0f, 0.0f);
+  configuration->error_color      = agora_color_rgba_create(0.0f, 0.0f, 0.0f, 0.0f);
+  configuration->color_background = agora_color_rgb_create(0.0f, 0.0f, 0.0f);
+
+  configuration->builtin_help_enabled = TRUE;
+  configuration->builtin_exit_enabled = TRUE;
+}
+
+/*
 Summary: a leaf command's alias, positional arguments, and keyword arguments.
 Description:
   command is the alias actually used, without parent subcommand names.
@@ -94,12 +252,18 @@ typedef struct ACommand {
 } ACommand;
 
 /*
-Summary: creates an idle REPL with no command sets.
+Summary: creates an idle REPL with no command sets using configuration.
+Params: configuration  required, fully initialized settings, borrowed for this call
 Returns: a new REPL; Nexus allocation failure aborts.
-Ownership: caller releases the REPL and all its command sets with destroy.
+Ownership:
+  Copies configuration and its prompt. Caller releases the REPL and all
+  its command sets with destroy.
+Errors:
+  NULL configuration/prompt, invalid presentation modes or color channels,
+  or a color_background whose alpha is not one asserts.
 Thread-safety: synchronize REPL operations and Nexus allocator/error-pool use.
 */
-extern ARepl *agora_repl_create(void);
+extern ARepl *agora_repl_create(const AReplConfiguration *configuration);
 
 /*
 Summary: destroys an idle REPL and all registered commands and command sets.
@@ -140,12 +304,12 @@ extern ACommandset *agora_repl_commandset_swap(ARepl *repl, ACommandset *command
 /*
 Summary: reads stdin and dispatches commands until EOF or a NULL command-set swap.
 Description:
-  Terminal prompts/help go to stdout; parse and executor errors go to
+  Configured prompts/help go to stdout; parse and executor errors go to
   stderr and the loop continues. Input/output failures end the loop. Single/double quotes,
   backslash escapes outside single quotes, -key/--key[=value], and -- are
   supported. A keyword without = consumes the next non-option token as its
   value. Negative numeric tokens are positional. No shell expansion occurs.
-  Unregistered help, exit, and quit are built-ins; registered aliases win.
+  Enabled, unregistered help, exit, and quit are built-ins; registered aliases win.
   Overlong lines and embedded NULs are rejected as whole lines.
 Ownership: callback strings are borrowed from this invocation's input buffer.
 Errors:

@@ -280,14 +280,15 @@ static void repl_test_input_write(void) {
 }
 
 int main(int argc, char **argv) {
-  AReplTestState state;
-  ACommand       command;
-  char           alias[] = "check";
-  char           help[]  = "Record arguments";
-  char           leaks[1024];
-  byte           eof_byte;
-  boolean        reached_eof;
-  NexusError    *error;
+  AReplConfiguration configuration;
+  AReplTestState     state;
+  ACommand           command;
+  char               alias[] = "check";
+  char               help[]  = "Record arguments";
+  char               leaks[1024];
+  byte               eof_byte;
+  boolean            reached_eof;
+  NexusError        *error;
 
   AGORA_CHECK(argc == 1 || argc == 2);
 
@@ -300,7 +301,9 @@ int main(int argc, char **argv) {
   }
 
   nexus_memory_bytes_clear(&state, NEXUS_SIZEOF(state));
-  state.repl     = agora_repl_create();
+  agora_repl_configuration_initialize(&configuration);
+
+  state.repl     = agora_repl_create(&configuration);
   state.root     = agora_repl_commandset_create(state.repl);
   state.children = agora_repl_commandset_create(state.repl);
 
@@ -362,7 +365,7 @@ int main(int argc, char **argv) {
   AGORA_CHECK(reached_eof && eof_byte == 165);
 
   agora_repl_destroy(state.repl);
-  agora_repl_destroy(agora_repl_create());
+  agora_repl_destroy(agora_repl_create(&configuration));
 
   AGORA_CHECK(nexus_memory_leak_report(leaks, NEXUS_SIZEOF(leaks)) < NEXUS_SIZEOF(leaks));
   AGORA_CHECK(nexus_strings_string_contains(leaks, "0 leak(s)"));

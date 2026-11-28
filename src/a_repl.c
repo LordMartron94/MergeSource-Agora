@@ -2,6 +2,8 @@
 
 #include "../agora.h"
 
+#define AGORA_REPL_COLOR_RESET "\033[0m"
+
 #define AGORA_ERROR_LIBRARY_IDENTIFIER NEXUS_PROGRAM_ERROR_LIBRARY_IDENTIFIER_CREATE((uint32)'A', (uint32)'G', (uint32)'O', (uint32)'R')
 #define AGORA_ERROR_REPL_FACILITY      NEXUS_PROGRAM_ERROR_FACILITY_IDENTIFIER_CREATE((uint32)'R', (uint32)'E', (uint32)'P', (uint32)'L')
 
@@ -38,6 +40,14 @@ struct ARepl {
   ACommandset *active;
 
   boolean running;
+
+  AReplConfiguration configuration;
+
+  char *prompt_storage;
+
+  char prompt_color_sequence[32];
+  char help_color_sequence[32];
+  char error_color_sequence[32];
 };
 
 static char *repl_string_copy(const char *text) {
@@ -55,6 +65,44 @@ static char *repl_string_copy(const char *text) {
 
 static boolean repl_character_is_space(char character) {
   return (boolean)(character == ' ' || character == '\t' || character == '\r' || character == '\n' || character == '\v' || character == '\f');
+}
+
+static boolean repl_output_mode_enabled(AReplOutputMode mode, boolean terminal) {
+  return (boolean)(mode == AROM_ALWAYS || (mode == AROM_AUTO && terminal));
+}
+
+static boolean repl_color_enabled(AReplOutputMode mode, AColor color, boolean terminal) {
+  return (boolean)(color.alpha > 0.0f && repl_output_mode_enabled(mode, terminal));
+}
+
+static void repl_color_validate(AColor color) {
+  (void)agora_color_rgba_create(color.red, color.green, color.blue, color.alpha);
+}
+
+static void repl_color_encode(AColor color, AColor background, char *buffer, uint_large capacity) {
+  real64                  inverse_alpha;
+  real64                  red_component;
+  real64                  green_component;
+  real64                  blue_component;
+  uint32                  red;
+  uint32                  green;
+  uint32                  blue;
+  NexusStringFormatResult formatted;
+
+  inverse_alpha = 1.0 - (real64)color.alpha;
+
+  red_component   = ((real64)color.red * color.alpha) + ((real64)background.red * inverse_alpha);
+  green_component = ((real64)color.green * color.alpha) + ((real64)background.green * inverse_alpha);
+  blue_component  = ((real64)color.blue * color.alpha) + ((real64)background.blue * inverse_alpha);
+
+  red   = (uint32)((red_component * 255.0) + 0.5);
+  green = (uint32)((green_component * 255.0) + 0.5);
+  blue  = (uint32)((blue_component * 255.0) + 0.5);
+
+  formatted = nexus_strings_string_format_with_truncation(buffer, capacity, "\033[38;2;%u;%u;%um", (unsigned int)red, (unsigned int)green,
+                                                          (unsigned int)blue);
+  NEXUS_PROGRAM_POSTCONDITION(!formatted.truncated, "Agora internal color sequence buffer must fit");
+  (void)formatted;
 }
 
 static ACommand *repl_command_find(const ACommandset *commandset, const char *alias) {
@@ -155,7 +203,7 @@ static NexusError *repl_output_write(const char *text) {
   return error;
 }
 
-static NexusError *repl_help_print(const ACommandset *commandset) {
+static NexusError *repl_help_body_print(const ARepl *repl, const ACommandset *commandset) {
   const ACommandEntry *entry;
   NexusError          *error;
   uint8                alias_index;
@@ -198,7 +246,7 @@ static NexusError *repl_help_print(const ACommandset *commandset) {
     }
   }
 
-  if (repl_command_find(commandset, "help") == NULL) {
+  if (repl->configuration.builtin_help_enabled && repl_command_find(commandset, "help") == NULL) {
     error = repl_output_write("help - list commands\n");
 
     if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
@@ -206,7 +254,7 @@ static NexusError *repl_help_print(const ACommandset *commandset) {
     }
   }
 
-  if (repl_command_find(commandset, "exit") == NULL) {
+  if (repl->configuration.builtin_exit_enabled && repl_command_find(commandset, "exit") == NULL) {
     error = repl_output_write("exit - stop the REPL\n");
 
     if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
@@ -214,11 +262,38 @@ static NexusError *repl_help_print(const ACommandset *commandset) {
     }
   }
 
-  if (repl_command_find(commandset, "quit") == NULL) {
+  if (repl->configuration.builtin_exit_enabled && repl_command_find(commandset, "quit") == NULL) {
     return repl_output_write("quit - stop the REPL\n");
   }
 
   return NEXUS_PROGRAM_ERROR_SUCCESS();
+}
+
+static NexusError *repl_help_print(const ARepl *repl) {
+  boolean     colored;
+  NexusError *error;
+  NexusError *reset_error;
+
+  colored = repl_color_enabled(repl->configuration.color_mode, repl->configuration.help_color, nexus_stdio_stdout_is_terminal());
+  error   = NEXUS_PROGRAM_ERROR_SUCCESS();
+
+  if (colored) {
+    error = repl_output_write(repl->help_color_sequence);
+  }
+
+  if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+    error = repl_help_body_print(repl, repl->active);
+  }
+
+  if (colored) {
+    reset_error = repl_output_write(AGORA_REPL_COLOR_RESET);
+
+    if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+      error = reset_error;
+    }
+  }
+
+  return error;
 }
 
 static NexusError *repl_line_execute(ARepl *repl, char *line) {
@@ -253,11 +328,12 @@ static NexusError *repl_line_execute(ARepl *repl, char *line) {
   }
 
   if (command == NULL) {
-    if (next_token == NULL && nexus_strings_string_equals(token, "help")) {
-      return repl_help_print(repl->active);
+    if (repl->configuration.builtin_help_enabled && next_token == NULL && nexus_strings_string_equals(token, "help")) {
+      return repl_help_print(repl);
     }
 
-    if (next_token == NULL && (nexus_strings_string_equals(token, "exit") || nexus_strings_string_equals(token, "quit"))) {
+    if (repl->configuration.builtin_exit_enabled && next_token == NULL &&
+        (nexus_strings_string_equals(token, "exit") || nexus_strings_string_equals(token, "quit"))) {
       repl->active = NULL;
 
       return NEXUS_PROGRAM_ERROR_SUCCESS();
@@ -361,12 +437,14 @@ static NexusError *repl_line_execute(ARepl *repl, char *line) {
   return error;
 }
 
-static boolean repl_error_print(NexusError *error) {
+static boolean repl_error_print(const ARepl *repl, NexusError *error) {
   char        buffer[1024];
   char       *trace;
   uint_large  length;
   boolean     written;
   NexusError *write_error;
+  NexusError *reset_error;
+  boolean     colored;
 
   length = nexus_program_errors_error_print(error, buffer, NEXUS_SIZEOF(buffer));
   trace  = buffer;
@@ -378,7 +456,24 @@ static boolean repl_error_print(NexusError *error) {
     (void)nexus_program_errors_error_print(error, trace, length + 1);
   }
 
-  write_error = nexus_stdio_stderr_write_cstring(trace);
+  colored     = repl_color_enabled(repl->configuration.color_mode, repl->configuration.error_color, nexus_stdio_stderr_is_terminal());
+  write_error = NEXUS_PROGRAM_ERROR_SUCCESS();
+
+  if (colored) {
+    write_error = nexus_stdio_stderr_write_cstring(repl->error_color_sequence);
+  }
+
+  if (write_error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+    write_error = nexus_stdio_stderr_write_cstring(trace);
+  }
+
+  if (colored) {
+    reset_error = nexus_stdio_stderr_write_cstring(AGORA_REPL_COLOR_RESET);
+
+    if (write_error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+      write_error = reset_error;
+    }
+  }
 
   if (write_error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
     write_error = nexus_stdio_stderr_write_cstring("\n");
@@ -397,13 +492,34 @@ static boolean repl_error_print(NexusError *error) {
 /* PUBLIC REPL API                                                              */
 /* ---------------------------------------------------------------------------- */
 
-ARepl *agora_repl_create(void) {
+ARepl *agora_repl_create(const AReplConfiguration *configuration) {
   ARepl *repl;
+
+  NEXUS_PROGRAM_PRECONDITION(configuration != NULL && configuration->prompt != NULL, "Agora configuration and prompt must not be NULL");
+  NEXUS_PROGRAM_PRECONDITION(configuration->prompt_mode >= AROM_AUTO && configuration->prompt_mode < AROM_COUNT, "Invalid Agora prompt mode");
+  NEXUS_PROGRAM_PRECONDITION(configuration->color_mode >= AROM_AUTO && configuration->color_mode < AROM_COUNT, "Invalid Agora color mode");
+
+  repl_color_validate(configuration->prompt_color);
+  repl_color_validate(configuration->help_color);
+  repl_color_validate(configuration->error_color);
+  repl_color_validate(configuration->color_background);
+
+  NEXUS_PROGRAM_PRECONDITION(configuration->color_background.alpha == 1.0f, "Agora color background must be opaque");
 
   repl              = (ARepl *)nexus_memory_allocate(NEXUS_SIZEOF(*repl));
   repl->commandsets = NULL;
   repl->active      = NULL;
   repl->running     = FALSE;
+
+  repl->configuration        = *configuration;
+  repl->prompt_storage       = repl_string_copy(configuration->prompt);
+  repl->configuration.prompt = repl->prompt_storage;
+
+  repl_color_encode(configuration->prompt_color, configuration->color_background, repl->prompt_color_sequence,
+                    NEXUS_SIZEOF(repl->prompt_color_sequence));
+  repl_color_encode(configuration->help_color, configuration->color_background, repl->help_color_sequence, NEXUS_SIZEOF(repl->help_color_sequence));
+  repl_color_encode(configuration->error_color, configuration->color_background, repl->error_color_sequence,
+                    NEXUS_SIZEOF(repl->error_color_sequence));
 
   return repl;
 }
@@ -437,6 +553,8 @@ void agora_repl_destroy(ARepl *repl) {
 
     nexus_memory_deallocate(commandset);
   }
+
+  nexus_memory_deallocate(repl->prompt_storage);
 
   nexus_memory_deallocate(repl);
 }
@@ -524,8 +642,10 @@ void agora_repl_run(ARepl *repl, ACommandset *initial_commandset) {
   byte        character;
   boolean     invalid_line;
   boolean     reached_eof;
-  boolean     interactive;
+  boolean     colored;
+  boolean     show_prompt;
   NexusError *error;
+  NexusError *reset_error;
 
   NEXUS_PROGRAM_PRECONDITION(repl != NULL && initial_commandset != NULL, "Agora REPL and initial command set must not be NULL");
   NEXUS_PROGRAM_PRECONDITION(initial_commandset->owner == repl, "Foreign Agora initial command set");
@@ -533,14 +653,32 @@ void agora_repl_run(ARepl *repl, ACommandset *initial_commandset) {
 
   repl->active  = initial_commandset;
   repl->running = TRUE;
-  interactive   = nexus_stdio_stdin_is_terminal();
+  show_prompt =
+      repl_output_mode_enabled(repl->configuration.prompt_mode, (boolean)(nexus_stdio_stdin_is_terminal() && nexus_stdio_stdout_is_terminal()));
 
   while (repl->active != NULL) {
-    if (interactive) {
-      error = repl_output_write("> ");
+    if (show_prompt && repl->configuration.prompt[0] != '\0') {
+      colored = repl_color_enabled(repl->configuration.color_mode, repl->configuration.prompt_color, nexus_stdio_stdout_is_terminal());
+      error   = NEXUS_PROGRAM_ERROR_SUCCESS();
+
+      if (colored) {
+        error = repl_output_write(repl->prompt_color_sequence);
+      }
+
+      if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+        error = repl_output_write(repl->configuration.prompt);
+      }
+
+      if (colored) {
+        reset_error = repl_output_write(AGORA_REPL_COLOR_RESET);
+
+        if (error->code == NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
+          error = reset_error;
+        }
+      }
 
       if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
-        (void)repl_error_print(error);
+        (void)repl_error_print(repl, error);
 
         break;
       }
@@ -549,7 +687,7 @@ void agora_repl_run(ARepl *repl, ACommandset *initial_commandset) {
     error = nexus_stdio_stdout_flush();
 
     if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
-      (void)repl_error_print(error);
+      (void)repl_error_print(repl, error);
 
       break;
     }
@@ -572,7 +710,7 @@ void agora_repl_run(ARepl *repl, ACommandset *initial_commandset) {
     }
 
     if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code) {
-      (void)repl_error_print(error);
+      (void)repl_error_print(repl, error);
 
       break;
     }
@@ -589,7 +727,7 @@ void agora_repl_run(ARepl *repl, ACommandset *initial_commandset) {
       error = repl_line_execute(repl, line);
     }
 
-    if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code && (!repl_error_print(error) || error->code == GLOBAL_AGORA_ERROR_REPL_OUTPUT)) {
+    if (error->code != NEXUS_PROGRAM_ERROR_SUCCESS()->code && (!repl_error_print(repl, error) || error->code == GLOBAL_AGORA_ERROR_REPL_OUTPUT)) {
       break;
     }
 
