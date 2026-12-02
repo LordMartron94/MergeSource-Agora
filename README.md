@@ -6,26 +6,21 @@ command sets, then read and dispatch input with `agora_repl_run`.
 
 ## Build
 
-MergeSource discovers this library automatically. From the workspace root:
+Provide `Nexus::Nexus`, `Echo::Echo`, and `Blaze::Blaze` in a consuming CMake
+project, then register Agora with `add_subdirectory`. Consumers include
+`<agora.h>` and link `Agora::Agora`.
+
+Build and test from the consuming project root:
 
 ```sh
-make TARGET=agora
+cmake -S . -B build/Debug -DCMAKE_BUILD_TYPE=Debug
+cmake --build build/Debug --target agora_repl_tests agora_color_tests --parallel 2
+ctest --test-dir build/Debug -R '^agora_' --output-on-failure
 ```
 
-Consumers include `<agora.h>` and link `Agora::Agora`. Agora builds as a shared
-library and propagates the Nexus and Echo targets and their public settings.
-Build inside MergeSource, or provide `Nexus::Nexus` and `Echo::Echo` from a parent
-CMake project.
-
-Run the REPL tests from the workspace root:
-
-```sh
-make configure
-cmake --build build/Debug --target \
-    agora_repl_tests agora_repl_configuration_tests \
-    agora_color_tests agora_repl_completion_tests
-ctest --test-dir build/Debug -R '^agora_(color|repl(_configuration|_completion)?)_tests$' --output-on-failure
-```
+Agora's `AColor` aliases Blaze's normalized `BColor`. Color conversion, packing,
+and compositing delegate to Blaze; Agora handles terminal rendering and hex-input
+parsing. All dependencies remain owned by the consuming project.
 
 Linux also provides `agora_repl_terminal_tests`, which drives a pseudo-terminal
 and checks completion before Enter and restoration of terminal settings.

@@ -91,24 +91,16 @@ static void repl_color_validate(AColor color) {
 }
 
 static void repl_color_encode(AColor color, AColor background, char *buffer, uint_large capacity) {
-  real64                  inverse_alpha;
-  real64                  red_component;
-  real64                  green_component;
-  real64                  blue_component;
+  uint32                  packed;
   uint32                  red;
   uint32                  green;
   uint32                  blue;
   NexusStringFormatResult formatted;
 
-  inverse_alpha = 1.0 - (real64)color.alpha;
-
-  red_component   = ((real64)color.red * color.alpha) + ((real64)background.red * inverse_alpha);
-  green_component = ((real64)color.green * color.alpha) + ((real64)background.green * inverse_alpha);
-  blue_component  = ((real64)color.blue * color.alpha) + ((real64)background.blue * inverse_alpha);
-
-  red   = (uint32)((red_component * 255.0) + 0.5);
-  green = (uint32)((green_component * 255.0) + 0.5);
-  blue  = (uint32)((blue_component * 255.0) + 0.5);
+  packed = blaze_color_srgb_pack(blaze_color_composite(color, background));
+  red    = packed >> 24u;
+  green  = (packed >> 16u) & 255u;
+  blue   = (packed >> 8u) & 255u;
 
   formatted = nexus_strings_string_format_with_truncation(buffer, capacity, "\033[38;2;%u;%u;%um", (unsigned int)red, (unsigned int)green,
                                                           (unsigned int)blue);

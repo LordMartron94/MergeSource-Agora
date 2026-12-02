@@ -16,16 +16,12 @@ if(agora_sources)
 
     target_include_directories(agora PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}")
 
-    if(TARGET MergeSource::Options)
-        target_link_libraries(agora PRIVATE MergeSource::Options)
-    endif()
-
-    target_link_libraries(agora PUBLIC Nexus::Nexus Echo::Echo)
+    target_link_libraries(agora PUBLIC Nexus::Nexus Echo::Echo Blaze::Blaze)
 else()
     add_library(agora INTERFACE)
 
     target_include_directories(agora INTERFACE "${CMAKE_CURRENT_SOURCE_DIR}")
-    target_link_libraries(agora INTERFACE Nexus::Nexus Echo::Echo)
+    target_link_libraries(agora INTERFACE Nexus::Nexus Echo::Echo Blaze::Blaze)
 endif()
 
 add_library(Agora::Agora ALIAS agora)
@@ -33,7 +29,7 @@ add_library(Agora::Agora ALIAS agora)
 if(BUILD_TESTING)
     add_executable(agora_repl_tests tests/a_repl_tests.c)
 
-    target_link_libraries(agora_repl_tests PRIVATE MergeSource::Options Agora::Agora)
+    target_link_libraries(agora_repl_tests PRIVATE Agora::Agora)
 
     add_test(NAME agora_repl_tests
         COMMAND "${CMAKE_COMMAND}"
@@ -46,7 +42,7 @@ if(BUILD_TESTING)
 
     add_executable(agora_repl_configuration_tests tests/a_repl_configuration_tests.c)
 
-    target_link_libraries(agora_repl_configuration_tests PRIVATE MergeSource::Options Agora::Agora)
+    target_link_libraries(agora_repl_configuration_tests PRIVATE Agora::Agora)
 
     add_test(NAME agora_repl_configuration_tests
         COMMAND "${CMAKE_COMMAND}"
@@ -59,20 +55,20 @@ if(BUILD_TESTING)
 
     add_executable(agora_color_tests tests/a_color_tests.c)
 
-    target_link_libraries(agora_color_tests PRIVATE MergeSource::Options Agora::Agora)
+    target_link_libraries(agora_color_tests PRIVATE Agora::Agora)
 
     add_test(NAME agora_color_tests COMMAND agora_color_tests)
 
     add_executable(agora_repl_completion_tests tests/a_repl_completion_tests.c)
 
-    target_link_libraries(agora_repl_completion_tests PRIVATE MergeSource::Options Agora::Agora)
+    target_link_libraries(agora_repl_completion_tests PRIVATE Agora::Agora)
 
     add_test(NAME agora_repl_completion_tests COMMAND agora_repl_completion_tests)
 
     if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
         add_executable(agora_repl_terminal_tests tests/a_repl_terminal_tests.c)
 
-        target_link_libraries(agora_repl_terminal_tests PRIVATE MergeSource::Options Agora::Agora)
+        target_link_libraries(agora_repl_terminal_tests PRIVATE Agora::Agora)
 
         find_library(AGORA_TEST_UTIL_LIBRARY util)
 

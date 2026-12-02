@@ -1,10 +1,11 @@
 #pragma once
 
 #include <nexus.h>
+#include <blaze.h>
 
 /*
 Summary: Agora command registration and synchronous, single-threaded REPL.
-Layer: command dispatch above Nexus and Echo.
+Layer: command dispatch above Nexus, Echo, and Blaze.
 */
 
 #ifndef AGORA_COMMAND_MAX_KWARG_COUNT
@@ -87,29 +88,13 @@ Description:
   zero alpha disables the slot; fractional alpha blends its RGB channels
   against the configuration's opaque color_background.
 */
-typedef struct AColor {
-  real32 red;
-  real32 green;
-  real32 blue;
-  real32 alpha;
-} AColor;
+typedef BColor AColor;
 
 /*
 Summary: constructs normalized RGBA; channels outside zero through one assert.
 */
 static NEXUS_MAYBE_UNUSED AColor agora_color_rgba_create(real32 red, real32 green, real32 blue, real32 alpha) {
-  AColor color;
-
-  NEXUS_PROGRAM_PRECONDITION(red >= 0.0f && red <= 1.0f && green >= 0.0f && green <= 1.0f && blue >= 0.0f && blue <= 1.0f && alpha >= 0.0f &&
-                                 alpha <= 1.0f,
-                             "Agora color channels must be finite and between zero and one");
-
-  color.red   = red;
-  color.green = green;
-  color.blue  = blue;
-  color.alpha = alpha;
-
-  return color;
+  return blaze_color_rgba_make(red, green, blue, alpha);
 }
 
 /*
@@ -151,17 +136,14 @@ static NEXUS_MAYBE_UNUSED AColor agora_color_hsl_create(real32 hue, real32 satur
 Summary: constructs opaque RGB from a numeric 0xRRGGBB value; higher bits assert.
 */
 static NEXUS_MAYBE_UNUSED AColor agora_color_hex_rgb_create(uint32 rgb) {
-  NEXUS_PROGRAM_PRECONDITION(rgb <= 0xffffffu, "Agora RGB hex value must fit in 24 bits");
-
-  return agora_color_rgb_create((real32)((rgb >> 16u) & 0xffu) / 255.0f, (real32)((rgb >> 8u) & 0xffu) / 255.0f, (real32)(rgb & 0xffu) / 255.0f);
+  return blaze_color_srgb_unpack((rgb << 8u) | 255u);
 }
 
 /*
 Summary: constructs RGBA from a numeric 0xRRGGBBAA value.
 */
 static NEXUS_MAYBE_UNUSED AColor agora_color_hex_rgba_create(uint32 rgba) {
-  return agora_color_rgba_create((real32)((rgba >> 24u) & 0xffu) / 255.0f, (real32)((rgba >> 16u) & 0xffu) / 255.0f,
-                                 (real32)((rgba >> 8u) & 0xffu) / 255.0f, (real32)(rgba & 0xffu) / 255.0f);
+  return blaze_color_srgb_unpack(rgba);
 }
 
 /*
